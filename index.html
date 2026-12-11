@@ -1436,7 +1436,8 @@ function mountGallery(root, data) {
       if (okCodes && okCodes.indexOf(r.status) !== -1) return r;
       if (r.status === 401) { var y = new Error('GitHub no aceptó el token. Creá uno nuevo y pegalo de nuevo.'); y.auth = true; throw y; }
       if (r.status === 403 || r.status === 404) {
-        var z = new Error(r.status === 404 ? 'No encontré el repositorio ' + cfg.owner + '/' + cfg.repo + ', o el token no tiene permiso sobre él (' + what + ').' : 'GitHub rechazó el permiso o hay límite de uso (' + what + '). Revisá los permisos del token.');
+        var gm = ''; try { gm = (await r.clone().json()).message || ''; } catch (er) {}
+        var z = new Error(r.status === 404 ? 'No encontré el repositorio ' + cfg.owner + '/' + cfg.repo + ', o el token no tiene permiso sobre él (' + what + ').' + (gm ? ' Mensaje de GitHub: "' + gm + '"' : '') : 'GitHub rechazó el permiso o hay límite de uso (' + what + '). Revisá los permisos del token.' + (gm ? ' Mensaje de GitHub: "' + gm + '"' : ''));
         z.auth = true; throw z;
       }
       if (!r.ok) { var t = ''; try { t = (await r.text()).slice(0, 160); } catch (er) {} throw new Error('GitHub respondió ' + r.status + ' en "' + what + '". ' + t); }
@@ -1449,26 +1450,31 @@ function mountGallery(root, data) {
     var slug = ghSlug(name);
     say('Subiendo la galería…');
     var b64 = (await readDataUrl(new Blob([html], { type: 'text/html' }))).split(',')[1];
-    await call(R + '/contents/' + slug + '/index.html', { method: 'PUT', headers: H, body: JSON.stringify({ message: 'Galería ' + slug, content: b64, branch: branch }) }, 'subir galería');
+    var put = await (await call(R + '/contents/' + slug + '/index.html', { method: 'PUT', headers: H, body: JSON.stringify({ message: 'Galería ' + slug, content: b64, branch: branch }) }, 'subir galería')).json();
+    var sha = put && put.commit && put.commit.sha;
     say('Activando GitHub Pages…');
     var pg = await call(R + '/pages', { headers: H }, 'ver Pages', [404]);
     if (pg.status === 404) {
       await call(R + '/pages', { method: 'POST', headers: H, body: JSON.stringify({ source: { branch: branch, path: '/' } }) }, 'activar Pages', [409]);
     }
     var base = /\.github\.io$/i.test(cfg.repo) ? 'https://' + cfg.owner.toLowerCase() + '.github.io/' : 'https://' + cfg.owner.toLowerCase() + '.github.io/' + cfg.repo + '/';
-    return { url: base + slug + '/', R: R, H: H };
+    return { url: base + slug + '/', R: R, H: H, sha: sha };
   }
-  /* Espera a que GitHub termine de publicar (hasta ~2 minutos). */
-  async function ghWaitBuilt(info, say) {
-    for (var n = 0; n < 40; n++) {
+  /* Consulta (sin bloquear) si GitHub ya publicó este cambio; avisa por onDone(true/false/null). */
+  async function ghWaitBuilt(info, onDone) {
+    for (var n = 0; n < 60; n++) {
+      await sleep(3000);
       try {
         var r = await fetch(info.R + '/pages/builds/latest', { headers: info.H });
-        if (r.ok) { var b = await r.json(); if (b.status === 'built') return true; if (b.status === 'errored') return false; }
+        if (r.ok) {
+          var b = await r.json();
+          var mine = !info.sha || !b.commit || b.commit === info.sha;
+          if (mine && b.status === 'built') return onDone(true);
+          if (mine && b.status === 'errored') return onDone(false);
+        }
       } catch (er) {}
-      say('GitHub está publicando… (puede tardar un par de minutos)');
-      await sleep(3000);
     }
-    return false;
+    onDone(null);
   }
   function linkDialog(html, name) {
     dialog(function (d, close) {
@@ -1500,13 +1506,18 @@ function mountGallery(root, data) {
         try {
           var info = await githubPublish(html, name, cfg, function (s) { res.textContent = s; });
           ghSet(cfg); saved = cfg;
-          var ready = await ghWaitBuilt(info, function (s) { res.textContent = s; });
           res.textContent = '';
-          var ok = E('div', 'p-ok'); ok.append(E('b', null, ready ? 'Link listo' : 'Link creado (GitHub todavía lo está publicando)'));
+          var ok = E('div', 'p-ok'); ok.append(E('b', null, 'Link creado'));
           var lk = E('a', 'p-link', info.url); lk.href = info.url; lk.target = '_blank'; lk.rel = 'noopener';
           var cp = E('button', 'p-btn pri', 'Copiar link'); cp.type = 'button';
           cp.addEventListener('click', function () { try { navigator.clipboard.writeText(info.url); cp.textContent = 'Copiado'; } catch (er) { cp.textContent = 'Copialo a mano'; } });
-          ok.append(lk, cp, E('span', 'p-hint', ready ? 'Probalo en una ventana de incógnito antes de mandarlo.' : 'Si al abrirlo dice "404", esperá uno o dos minutos y recargá: GitHub tarda en publicar los cambios.'));
+          var st = E('span', 'p-hint', 'GitHub está activando el link (suele tardar de 1 a 3 minutos). Ya podés copiarlo; si al abrirlo dice 404, esperá un poco y recargá.');
+          ok.append(lk, cp, st);
+          ghWaitBuilt(info, function (okb) {
+            if (okb === true) { ok.firstChild.textContent = 'Link listo'; st.textContent = 'Ya está activo. Probalo en una ventana de incógnito antes de mandarlo.'; }
+            else if (okb === false) st.textContent = 'GitHub informó un error al publicar. Revisá la pestaña Actions del repositorio.';
+            else st.textContent = 'Todavía no pude confirmar que esté activo. Probá abrir el link en unos minutos.';
+          });
           res.append(ok); pub.style.display = 'none'; chg.style.display = 'none';
         } catch (er) {
           pub.disabled = false; pub.textContent = 'Publicar y obtener link';
